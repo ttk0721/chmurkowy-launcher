@@ -6,6 +6,7 @@ pub mod main;
 pub mod packs;
 pub mod settings;
 pub mod update;
+pub mod zamykanie;
 
 use crate::theme::{self, Ikona};
 

@@ -2,6 +2,7 @@ pub mod aktualizacja;
 pub mod auth;
 pub mod bledy;
 pub mod game_install;
+pub mod gra;
 pub mod hash;
 pub mod java;
 pub mod javy;

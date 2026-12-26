@@ -23,6 +23,11 @@ pub fn rysuj(app: &mut App, ctx: &egui::Context) {
                 if ui.add(theme::przycisk_zwykly("Wróć")).clicked() {
                     app.widok = Widok::Glowny;
                 }
+                if app.gra_dziala {
+                    super::zamykanie::przycisk(app, ui, |napis| {
+                        theme::przycisk_zwykly(napis).min_size(egui::vec2(130.0, 44.0))
+                    });
+                }
                 if ui
                     .add(theme::przycisk_zwykly("Kopiuj log"))
                     .on_hover_text("Wklej to w wiadomości do administracji serwera.")

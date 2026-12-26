@@ -42,6 +42,8 @@ pub enum Wiadomosc {
     /// Gra ruszyła — czas schować okno, jeśli gracz sobie tego życzy.
     GraWystartowala,
     GraZakonczona(Option<i32>),
+    /// Gracz zamknął grę przyciskiem w launcherze.
+    GraZamknieta,
     /// Nowa wersja launchera leży już pod tą ścieżką. Trzeba ją odpalić
     /// i zakończyć bieżący proces.
     ZrestartujDo(PathBuf),
@@ -112,6 +114,11 @@ pub struct App {
     pub zajety: bool,
     /// Prawda od startu gry do jej zakończenia.
     pub gra_dziala: bool,
+    /// Wspólne z zadaniem, które pilnuje gry: `true` każe mu ją zamknąć.
+    /// Przy każdym uruchomieniu nowe, żeby stara prośba nie ubiła nowej gry.
+    zamknij_gre: Arc<AtomicBool>,
+    /// Okienko „na pewno zamknąć grę?" jest otwarte.
+    pub pyta_o_zamkniecie_gry: bool,
     /// Podgląd logu gry — jedyny sposób, żeby gracz sprawdził, czy paczka
     /// się jeszcze ładuje, czy proces dawno stanął.
     pub konsola: chmurka_core::konsola::Konsola,
@@ -232,6 +239,8 @@ impl App {
             shadery: StanShaderow::default(),
             zajety: false,
             gra_dziala: false,
+            zamknij_gre: Arc::new(AtomicBool::new(false)),
+            pyta_o_zamkniecie_gry: false,
             konsola: chmurka_core::konsola::Konsola::nowa(sciezka_logu),
             schowaj_okno: false,
             przywroc_okno: false,
@@ -850,6 +859,17 @@ impl App {
         }
     }
 
+    /// Prosi zadanie pilnujące gry, żeby ją zamknęło.
+    pub fn zamknij_gre(&mut self) {
+        self.pyta_o_zamkniecie_gry = false;
+        self.zamknij_gre.store(true, Ordering::SeqCst);
+    }
+
+    /// Prośba o zamknięcie już poszła, ale gra jeszcze nie zniknęła.
+    pub fn gra_sie_zamyka(&self) -> bool {
+        self.gra_dziala && self.zamknij_gre.load(Ordering::SeqCst)
+    }
+
     /// Czy da się teraz wejść na ekran logowania.
     pub fn mozna_logowac(&self) -> bool {
         !self.zajety || self.kod.is_some()
@@ -982,6 +1002,19 @@ impl App {
                             .unwrap_or_else(|| "nieznanym".into())
                     ));
                 }
+                Wiadomosc::GraZamknieta => {
+                    // Celowo bez „zamknij launcher po grze": kto ubija
+                    // zawieszoną grę, zwykle chce zaraz odpalić ją od nowa.
+                    self.odswiez_paczki();
+                    self.zajety = false;
+                    self.gra_dziala = false;
+                    self.postep = None;
+                    self.przywroc_okno = true;
+                    if self.widok == Widok::Konsola {
+                        self.widok = Widok::Glowny;
+                    }
+                    self.log.push("Gra zamknięta z launchera.".into());
+                }
                 Wiadomosc::Wolny => {
                     self.zajety = false;
                     self.postep = None;
@@ -1082,6 +1115,12 @@ impl eframe::App for App {
             Widok::Blad => crate::views::error::rysuj(self, ctx),
             Widok::Konsola => crate::views::console::rysuj(self, ctx),
             Widok::Aktualizacja => crate::views::update::rysuj(self, ctx),
+        }
+
+        // Gra mogła skończyć się sama, zanim gracz odpowiedział.
+        self.pyta_o_zamkniecie_gry &= self.gra_dziala;
+        if self.pyta_o_zamkniecie_gry {
+            crate::views::zamykanie::okno(self, ctx);
         }
 
         // Na wierzchu, po narysowaniu ekranu — inaczej okienko schowałoby się
@@ -1196,6 +1235,8 @@ pub fn uruchom(app: &mut App) {
     app.blad_z_kodem = None;
     app.zajety = true;
     app.log.clear();
+    app.zamknij_gre = Arc::new(AtomicBool::new(false));
+    let zamknij = app.zamknij_gre.clone();
 
     app.w_tle(async move {
         let n2 = n.clone();
@@ -1203,7 +1244,7 @@ pub fn uruchom(app: &mut App) {
             let _ = n2.send(Wiadomosc::Postep(p));
         });
 
-        odpal_z_samonaprawa(&data, &m, &konto, &ustawienia, postep, &n).await;
+        odpal_z_samonaprawa(&data, &m, &konto, &ustawienia, postep, &n, &zamknij).await;
     });
 }
 
@@ -1223,14 +1264,24 @@ async fn odpal_z_samonaprawa(
     ustawienia: &Ustawienia,
     postep: Arc<dyn Fn(Progress) + Send + Sync>,
     n: &Sender<Wiadomosc>,
+    zamknij: &Arc<AtomicBool>,
 ) {
     use chmurka_core::bledy::Samonaprawa;
 
     const PODEJSCIA: u32 = 3;
     for podejscie in 1..=PODEJSCIA {
         let ruszyla = Arc::new(AtomicBool::new(false));
-        let e = match przygotuj_i_odpal(data, m, konto, ustawienia, postep.clone(), n, &ruszyla)
-            .await
+        let e = match przygotuj_i_odpal(
+            data,
+            m,
+            konto,
+            ustawienia,
+            postep.clone(),
+            n,
+            &ruszyla,
+            zamknij,
+        )
+        .await
         {
             Ok(()) => return,
             Err(e) => e,
@@ -1280,6 +1331,7 @@ async fn przygotuj_i_odpal(
     postep: Arc<dyn Fn(Progress) + Send + Sync>,
     n: &Sender<Wiadomosc>,
     ruszyla: &AtomicBool,
+    zamknij: &Arc<AtomicBool>,
 ) -> Result<(), BladLaunchera> {
     use chmurka_core::*;
 
@@ -1414,6 +1466,7 @@ async fn przygotuj_i_odpal(
         "Uruchamiam grę…",
     )));
 
+    gra::wydziel(&mut cmd);
     let mut dziecko = cmd
         .stdout(std::process::Stdio::from(uchwyt))
         .stderr(std::process::Stdio::from(uchwyt2))
@@ -1425,7 +1478,8 @@ async fn przygotuj_i_odpal(
     ruszyla.store(true, Ordering::SeqCst);
     let _ = n.send(Wiadomosc::GraWystartowala);
 
-    let status = tokio::task::spawn_blocking(move || dziecko.wait())
+    let zamknij = zamknij.clone();
+    let koniec = tokio::task::spawn_blocking(move || gra::czekaj(&mut dziecko, &zamknij))
         .await
         .map_err(|e| BladLaunchera::Plik("oczekiwanie na grę".into(), std::io::Error::other(e)))?
         .map_err(|e| BladLaunchera::Plik("oczekiwanie na grę".into(), e))?;
@@ -1446,6 +1500,14 @@ async fn przygotuj_i_odpal(
             "Twoja komenda po zakończeniu gry nie wykonała się poprawnie ({e}).              Sama gra zakończyła się normalnie."
         )));
     }
+
+    // Przed sprawdzeniem kodu: ubita gra kończy się „błędem", ale gracz sam
+    // tego chciał, więc ekran awarii byłby nie na miejscu.
+    if koniec.na_prosbe {
+        let _ = n.send(Wiadomosc::GraZamknieta);
+        return Ok(());
+    }
+    let status = koniec.status;
 
     if status.success() {
         let _ = n.send(Wiadomosc::GraZakonczona(status.code()));
