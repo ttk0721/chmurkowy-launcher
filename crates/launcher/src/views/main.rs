@@ -168,7 +168,9 @@ pub fn rysuj(app: &mut App, ctx: &egui::Context) {
                 } else {
                     "ZALOGUJ SIĘ"
                 };
-                if ui
+                if app.gra_dziala {
+                    super::zamykanie::przycisk(app, ui, theme::przycisk_glowny);
+                } else if ui
                     .add_enabled(gotowy, theme::przycisk_glowny(napis))
                     .clicked()
                 {
@@ -178,7 +180,10 @@ pub fn rysuj(app: &mut App, ctx: &egui::Context) {
                         app.widok = ekran_kont(app);
                     }
                 }
-                if app.zajety {
+                if app.gra_dziala {
+                    ui.add_space(theme::S1);
+                    ui.label(theme::drobny("Minecraft jest uruchomiony"));
+                } else if app.zajety {
                     ui.add_space(theme::S1);
                     ui.label(theme::drobny("Pracuję…"));
                 }
