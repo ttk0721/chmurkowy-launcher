@@ -27,7 +27,24 @@ pub fn rysuj(app: &mut App, ctx: &egui::Context) {
             ui.add_space(theme::S2);
 
             ui.horizontal(|ui| {
-                if ui
+                if b.wymaga_logowania() {
+                    if ui
+                        .add(
+                            theme::przycisk_glowny("Zaloguj przez Microsoft")
+                                .min_size(egui::vec2(260.0, 44.0)),
+                        )
+                        .clicked()
+                    {
+                        app.otworz_logowanie();
+                    }
+                    if ui
+                        .add(theme::przycisk_zwykly("Wróć").min_size(egui::vec2(90.0, 44.0)))
+                        .clicked()
+                    {
+                        app.blad_z_kodem = None;
+                        app.widok = Widok::Glowny;
+                    }
+                } else if ui
                     .add(
                         theme::przycisk_glowny("Spróbuj ponownie")
                             .min_size(egui::vec2(200.0, 44.0)),

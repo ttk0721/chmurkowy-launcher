@@ -2,6 +2,32 @@ use crate::app::{App, Widok};
 use crate::theme;
 use chmurka_core::auth::store::Rodzaj;
 
+/// Co naprawdę dzieje się z wybranym kontem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StanWybranego {
+    Gotowe,
+    Laczenie,
+    Wylogowane,
+}
+
+/// Samo wybranie konta nie znaczy, że da się na nim grać: zapamiętane
+/// logowanie mogło wygasnąć. Wcześniej lista i tak pisała „używane teraz"
+/// i nie dawała żadnego sposobu, żeby zalogować się od nowa.
+fn stan_wybranego(
+    ma_sesje: bool,
+    wznawia: bool,
+    zajety: bool,
+    czeka_na_kod: bool,
+) -> StanWybranego {
+    if ma_sesje {
+        StanWybranego::Gotowe
+    } else if wznawia || (zajety && !czeka_na_kod) {
+        StanWybranego::Laczenie
+    } else {
+        StanWybranego::Wylogowane
+    }
+}
+
 /// Menedżer kont: lista, przełączanie, dodawanie i usuwanie.
 ///
 /// Wcześniej wszystko siedziało na ekranie logowania, przez co zarządzanie
@@ -62,6 +88,13 @@ fn lista(app: &mut App, ui: &mut egui::Ui) {
     let konta = app.konta.konta.clone();
     let mut przelacz = None;
     let mut zapomnij = None;
+    let mut zaloguj = false;
+    let stan = stan_wybranego(
+        app.konto.is_some(),
+        app.wznawia_sesje,
+        app.zajety,
+        app.kod.is_some(),
+    );
 
     for konto in &konta {
         let klucz = konto.klucz();
@@ -107,11 +140,25 @@ fn lista(app: &mut App, ui: &mut egui::Ui) {
                             zapomnij = Some(klucz.clone());
                         }
                         if aktywne {
-                            ui.label(
-                                egui::RichText::new("● używane teraz")
-                                    .size(11.0)
-                                    .color(theme::SUKCES),
-                            );
+                            let (napis, kolor) = match stan {
+                                StanWybranego::Gotowe => ("● używane teraz", theme::SUKCES),
+                                StanWybranego::Laczenie => {
+                                    ("łączę z kontem…", theme::TEKST_PRZYGASZONY)
+                                }
+                                StanWybranego::Wylogowane => {
+                                    if ui
+                                        .add(
+                                            theme::przycisk_zwykly("Zaloguj ponownie")
+                                                .min_size(egui::vec2(140.0, 36.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        zaloguj = true;
+                                    }
+                                    ("wymaga zalogowania", theme::BLAD)
+                                }
+                            };
+                            ui.label(egui::RichText::new(napis).size(11.0).color(kolor));
                         } else if ui
                             .add_enabled(
                                 !app.zajety,
@@ -128,6 +175,9 @@ fn lista(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(theme::S1);
     }
 
+    if zaloguj {
+        app.zaloguj_ponownie();
+    }
     if let Some(k) = przelacz {
         app.przelacz_konto(&k);
     }
@@ -141,14 +191,13 @@ fn dodawanie(app: &mut App, ui: &mut egui::Ui) {
 
     if ui
         .add_enabled(
-            !app.zajety,
+            app.mozna_logowac(),
             theme::przycisk_zwykly("Dodaj konto Microsoft").min_size(egui::vec2(280.0, 44.0)),
         )
         .clicked()
     {
         // Kod urządzenia pokazuje ekran logowania — tu tylko go zaczynamy.
-        app.widok = Widok::Logowanie;
-        crate::app::zaloguj_microsoft(app);
+        app.otworz_logowanie();
     }
     ui.add_space(4.0);
     ui.label(theme::drobny(
@@ -202,4 +251,49 @@ fn dodawanie(app: &mut App, ui: &mut egui::Ui) {
         "Działa tylko na serwerze z online-mode=false. Kont offline możesz \
          mieć kilka — po jednym dla każdego, kto gra na tym komputerze.",
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Zgloszenie od gracza: konto z wygaslym logowaniem bylo opisane jako
+    /// „uzywane teraz" i nie dalo sie na nie zalogowac.
+    #[test]
+    fn wybrane_konto_bez_sesji_wymaga_zalogowania() {
+        assert_eq!(
+            stan_wybranego(false, false, false, false),
+            StanWybranego::Wylogowane
+        );
+    }
+
+    #[test]
+    fn w_trakcie_laczenia_nie_kazemy_sie_logowac() {
+        assert_eq!(
+            stan_wybranego(false, true, false, false),
+            StanWybranego::Laczenie
+        );
+        assert_eq!(
+            stan_wybranego(false, false, true, false),
+            StanWybranego::Laczenie
+        );
+    }
+
+    /// Po wyjsciu z ekranu z kodem przyciskiem „Wroc" gracz musi miec jak
+    /// do niego wrocic.
+    #[test]
+    fn czekajacy_kod_nie_blokuje_przycisku() {
+        assert_eq!(
+            stan_wybranego(false, false, true, true),
+            StanWybranego::Wylogowane
+        );
+    }
+
+    #[test]
+    fn dzialajaca_sesja_jest_uzywana() {
+        assert_eq!(
+            stan_wybranego(true, false, true, false),
+            StanWybranego::Gotowe
+        );
+    }
 }
