@@ -45,6 +45,17 @@ impl BladUzytkownika {
         }
     }
 
+    /// Czy z tego błędu wychodzi się ponownym logowaniem.
+    ///
+    /// Rada „kliknij Zaloguj przez Microsoft" ma sens tylko wtedy, gdy taki
+    /// przycisk faktycznie jest na ekranie — a przez długi czas go nie było.
+    pub fn wymaga_logowania(&self) -> bool {
+        matches!(
+            self.kod.as_str(),
+            "KONTO-01" | "KONTO-05" | "KONTO-09" | "KONTO-10" | "KONTO-11" | "KONTO-12"
+        )
+    }
+
     /// Raport do wklejenia administracji serwera.
     ///
     /// Wersję przyjmujemy z zewnątrz, bo `env!("CARGO_PKG_VERSION")` zwróciłby
@@ -1226,6 +1237,35 @@ mod tests {
             "{:?}",
             b.co_zrobic
         );
+    }
+
+    /// Zgloszenie od gracza: ekran kazal kliknac „Zaloguj przez Microsoft",
+    /// a takiego przycisku nigdzie nie bylo. Kazdy blad z ta rada musi go miec.
+    #[test]
+    fn rada_o_logowaniu_idzie_w_parze_z_przyciskiem() {
+        use crate::auth::msa::PowodOdmowy;
+
+        let mut bledy = vec![AuthError::Wygasl, AuthError::BrakGry];
+        for powod in [
+            PowodOdmowy::Odrzucone,
+            PowodOdmowy::KodNiewazny,
+            PowodOdmowy::KontoWymagaDzialania,
+            PowodOdmowy::ZapisaneLogowanieWygaslo,
+            PowodOdmowy::Inny,
+        ] {
+            bledy.push(AuthError::Odmowa {
+                powod,
+                szczegoly: "x".into(),
+            });
+        }
+        for e in bledy {
+            let b = BladLaunchera::Logowanie(e).dla_uzytkownika();
+            let radzi = b
+                .co_zrobic
+                .iter()
+                .any(|k| k.contains("„Zaloguj przez Microsoft”"));
+            assert!(!radzi || b.wymaga_logowania(), "{}", b.kod);
+        }
     }
 
     /// Zadna z nowych odmow nie moze isc do samonaprawy — ponawianie logowania

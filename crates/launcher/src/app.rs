@@ -35,6 +35,10 @@ pub enum Wiadomosc {
         konto: Box<Account>,
         refresh_token: String,
     },
+    /// Ciche wznowienie sesji przy starcie się nie udało.
+    WznowienieNieudane,
+    /// Zapamiętane logowanie odrzucone — trzeba przejść przez kod od nowa.
+    PotrzebnyKod,
     /// Gra ruszyła — czas schować okno, jeśli gracz sobie tego życzy.
     GraWystartowala,
     GraZakonczona(Option<i32>),
@@ -59,6 +63,8 @@ pub struct App {
     pub widok: Widok,
     pub manifest: Option<Manifest>,
     pub konto: Option<Account>,
+    /// Trwa ciche wznawianie sesji po starcie launchera.
+    pub wznawia_sesje: bool,
     /// Wszystkie zapamiętane konta — online i offline naraz.
     pub konta: chmurka_core::auth::store::Konta,
     pub kod: Option<DeviceCode>,
@@ -189,16 +195,18 @@ impl App {
 
         let mut app = Self {
             katalog_danych,
-            // Furtka do pracy nad wyglądem: CHMURKA_WIDOK=logowanie|ustawienia
+            // Furtka do pracy nad wyglądem: CHMURKA_WIDOK=logowanie|konta|ustawienia
             widok: match std::env::var("CHMURKA_WIDOK").as_deref() {
                 Ok("logowanie") => Widok::Logowanie,
+                Ok("konta") => Widok::Konta,
                 Ok("ustawienia") => Widok::Ustawienia,
-                Ok("blad") => Widok::Blad,
+                Ok("blad" | "blad-logowania") => Widok::Blad,
                 Ok("paczki") => Widok::Paczki,
                 _ => Widok::Glowny,
             },
             manifest: None,
             konto: None,
+            wznawia_sesje: false,
             konta: chmurka_core::auth::store::Konta::default(),
             kod: None,
             postep: None,
@@ -255,8 +263,14 @@ impl App {
         }
 
         // Podgląd ekranu błędu przy pracy nad wyglądem: CHMURKA_WIDOK=blad
+        // albo CHMURKA_WIDOK=blad-logowania.
         if app.widok == Widok::Blad {
-            app.blad_z_kodem = Some(
+            let blad = if std::env::var("CHMURKA_WIDOK").as_deref() == Ok("blad-logowania") {
+                BladLaunchera::Logowanie(msa::AuthError::Odmowa {
+                    powod: msa::PowodOdmowy::ZapisaneLogowanieWygaslo,
+                    szczegoly: "invalid_grant".into(),
+                })
+            } else {
                 BladLaunchera::GraPadla {
                     kod: Some(1),
                     ogon_logu: "java.lang.OutOfMemoryError: Java heap space\n\tat net.minecraft.client.main.Main.main(Main.java:1)".into(),
@@ -264,8 +278,8 @@ impl App {
                     zabita_przez_system: false,
                     sterta_mb: 4096,
                 }
-                .dla_uzytkownika(),
-            );
+            };
+            app.blad_z_kodem = Some(blad.dla_uzytkownika());
         }
         let opis = przeprowadzka.opis();
         if !opis.is_empty() {
@@ -703,7 +717,7 @@ impl App {
     ///
     /// Konto offline odtwarzamy od ręki — nick wystarczy, sieć niepotrzebna.
     /// Przy koncie Microsoft odświeżamy token w tle; niepowodzenie jest ciche,
-    /// gracz po prostu zobaczy ekran kont.
+    /// gracz zobaczy na ekranie kont, że to konto wymaga zalogowania.
     fn wznow_sesje(&mut self) {
         use chmurka_core::auth::store;
 
@@ -723,17 +737,12 @@ impl App {
         };
 
         let n = self.nadawca.clone();
+        self.wznawia_sesje = true;
         self.w_tle(async move {
-            let client_id = "00000000402b5328";
-            let Ok(t) = msa::refresh(client_id, &token).await else {
-                return;
-            };
-            if let Ok(konto) = msa::zaloguj_minecraft(&t).await {
-                let _ = n.send(Wiadomosc::ZapamietajKonto {
-                    konto: Box::new(konto),
-                    refresh_token: t.refresh_token,
-                });
-            }
+            let _ = n.send(match odswiez_sesje(&token).await {
+                Ok(w) => w,
+                Err(_) => Wiadomosc::WznowienieNieudane,
+            });
         });
     }
 
@@ -787,30 +796,63 @@ impl App {
                 let n = self.nadawca.clone();
                 self.zajety = true;
                 self.w_tle(async move {
-                    let client_id = "00000000402b5328";
-                    match msa::refresh(client_id, &token).await {
-                        Ok(t) => match msa::zaloguj_minecraft(&t).await {
-                            Ok(konto) => {
-                                let _ = n.send(Wiadomosc::ZapamietajKonto {
-                                    konto: Box::new(konto),
-                                    refresh_token: t.refresh_token,
-                                });
-                            }
-                            Err(e) => {
-                                let _ = n.send(Wiadomosc::BladZKodem(Box::new(
-                                    BladLaunchera::Logowanie(e).dla_uzytkownika(),
-                                )));
-                            }
-                        },
-                        Err(e) => {
-                            let _ = n.send(Wiadomosc::BladZKodem(Box::new(
-                                BladLaunchera::Logowanie(e).dla_uzytkownika(),
-                            )));
-                        }
-                    }
+                    let _ = n.send(match odswiez_sesje(&token).await {
+                        Ok(w) => w,
+                        Err(e) => Wiadomosc::BladZKodem(Box::new(
+                            BladLaunchera::Logowanie(e).dla_uzytkownika(),
+                        )),
+                    });
                 });
             }
         }
+    }
+
+    /// Przywraca sesję wybranego konta, które jest na liście, ale nie działa.
+    ///
+    /// Najpierw próbujemy zapamiętanego tokenu, bo przy starcie bez internetu
+    /// jest nadal dobry i nie ma po co męczyć gracza kodem. Dopiero gdy
+    /// Microsoft go odrzuci, przechodzimy do logowania kodem.
+    pub fn zaloguj_ponownie(&mut self) {
+        use chmurka_core::auth::store;
+
+        if self.kod.is_some() {
+            self.otworz_logowanie();
+            return;
+        }
+        let Some(store::Rodzaj::Microsoft { refresh_token }) =
+            self.konta.wybrane().map(|k| k.rodzaj.clone())
+        else {
+            return;
+        };
+        let n = self.nadawca.clone();
+        self.zajety = true;
+        self.w_tle(async move {
+            let _ = n.send(match odswiez_sesje(&refresh_token).await {
+                Ok(w) => w,
+                Err(msa::AuthError::Odmowa { .. }) => Wiadomosc::PotrzebnyKod,
+                Err(e) => {
+                    Wiadomosc::BladZKodem(Box::new(BladLaunchera::Logowanie(e).dla_uzytkownika()))
+                }
+            });
+        });
+    }
+
+    /// Pokazuje ekran logowania i zaczyna je, jeśli jeszcze nie trwa.
+    ///
+    /// Gdy gracz wyszedł z ekranu z kodem przyciskiem „Wróć", kod jest nadal
+    /// ważny — wtedy tylko do niego wracamy.
+    pub fn otworz_logowanie(&mut self) {
+        self.blad_z_kodem = None;
+        self.komunikat = None;
+        self.widok = Widok::Logowanie;
+        if self.kod.is_none() && !self.zajety {
+            zaloguj_microsoft(self);
+        }
+    }
+
+    /// Czy da się teraz wejść na ekran logowania.
+    pub fn mozna_logowac(&self) -> bool {
+        !self.zajety || self.kod.is_some()
     }
 
     /// Usuwa konto z listy i przechodzi na następne, jeśli jakieś zostało.
@@ -875,11 +917,17 @@ impl App {
                     konto,
                     refresh_token,
                 } => {
+                    self.wznawia_sesje = false;
                     self.zapamietaj_konto(*konto, Some(refresh_token));
                     self.kod = None;
                     self.zajety = false;
                     self.widok = Widok::Glowny;
                     self.komunikat = None;
+                }
+                Wiadomosc::WznowienieNieudane => self.wznawia_sesje = false,
+                Wiadomosc::PotrzebnyKod => {
+                    self.zajety = false;
+                    self.otworz_logowanie();
                 }
                 Wiadomosc::JavaSprawdzona(wynik) => {
                     self.wynik_javy = Some(*wynik);
@@ -1044,10 +1092,27 @@ impl eframe::App for App {
     }
 }
 
+/// Identyfikator aplikacji, którym odświeżamy zapamiętane logowania. Służy
+/// też do logowania, zanim pobierze się manifest z tą samą wartością.
+const MSA_CLIENT_ID: &str = "00000000402b5328";
+
+/// Zamienia zapamiętany token na gotowe do gry konto.
+async fn odswiez_sesje(refresh_token: &str) -> Result<Wiadomosc, msa::AuthError> {
+    let t = msa::refresh(MSA_CLIENT_ID, refresh_token).await?;
+    let konto = msa::zaloguj_minecraft(&t).await?;
+    Ok(Wiadomosc::ZapamietajKonto {
+        konto: Box::new(konto),
+        refresh_token: t.refresh_token,
+    })
+}
+
 /// Startuje logowanie Microsoft w tle i odpytuje o token aż do skutku.
 pub fn zaloguj_microsoft(app: &mut App) {
-    let Some(m) = &app.manifest else { return };
-    let client_id = m.auth.msa_client_id.clone();
+    let client_id = app
+        .manifest
+        .as_ref()
+        .map(|m| m.auth.msa_client_id.clone())
+        .unwrap_or_else(|| MSA_CLIENT_ID.to_string());
     let n = app.nadawca.clone();
 
     app.blad_z_kodem = None;
